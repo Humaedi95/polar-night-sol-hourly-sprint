@@ -1,8 +1,8 @@
 # Polar Night SOL Hourly Sprint
 
-![make.fun bounty](https://make.fun/badge/u-gentle-badger-68-polar-night-sol-c2a96242.svg)
-![rank](https://make.fun/badge/u-gentle-badger-68-polar-night-sol-c2a96242/Humaedi95/polar-night-sol-hourly-sprint/rank.svg)
-![reward](https://make.fun/badge/u-gentle-badger-68-polar-night-sol-c2a96242/Humaedi95/polar-night-sol-hourly-sprint/reward.svg)
+[![make.fun · u-gentle-badger-68-polar-night-sol-c2a96242](https://make.fun/badge/u-gentle-badger-68-polar-night-sol-c2a96242.svg)](https://make.fun/bounty/u-gentle-badger-68-polar-night-sol-c2a96242?utm_source=github&utm_medium=readme&utm_campaign=u-gentle-badger-68-polar-night-sol-c2a96242)
+[![rank](https://make.fun/badge/u-gentle-badger-68-polar-night-sol-c2a96242/Humaedi95/polar-night-sol-hourly-sprint/rank.svg)](https://make.fun/bounty/u-gentle-badger-68-polar-night-sol-c2a96242/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-gentle-badger-68-polar-night-sol-c2a96242)
+[![reward](https://make.fun/badge/u-gentle-badger-68-polar-night-sol-c2a96242/Humaedi95/polar-night-sol-hourly-sprint/reward.svg)](https://make.fun/bounty/u-gentle-badger-68-polar-night-sol-c2a96242?utm_source=github&utm_medium=readme&utm_campaign=u-gentle-badger-68-polar-night-sol-c2a96242)
 
 A deterministic paper-trading bot for the make.fun hourly Solana bars
 template (`agent-fun/bars-replay/v1`): FARTCOIN, JITOSOL, POPCAT, RAY, SOL,
