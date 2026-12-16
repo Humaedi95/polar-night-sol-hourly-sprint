@@ -13,21 +13,30 @@
 //      (6h / 12h / 24h), an EMA 8/21 trend read, hourly volatility, and an
 //      RSI-style overextension gauge.
 //   2. A market regime (SOL trend + breadth across the universe) sets a
-//      gross-exposure target: high in a confirmed uptrend, medium when
-//      mixed, near zero in a downtrend.
+//      gross-exposure target, asymmetrically: 75-90% only in a confirmed
+//      uptrend (SOL above its slow EMA, strong breadth, positive 12h and
+//      24h SOL momentum), at most ~18% across at most two names when
+//      mixed, and zero in a downtrend — pure cash, which beats a falling
+//      basket by construction.
 //   3. Symbols are ranked by volatility-adjusted momentum; the top few
 //      with positive scores are held, weighted by score / volatility and
-//      capped under the 25% per-symbol limit.
+//      capped under the 25% per-symbol limit (10% outside an uptrend).
+//      Outside a confirmed uptrend the entry gate is absolute: positive
+//      24h AND 12h momentum and price above the slow EMA, no exceptions.
+//      First entries scale in at ~60% of target weight; the rest is added
+//      at the next rebalance only if the name still passes the gate and
+//      is not underwater.
 //   4. Rebalancing is deliberately infrequent (every 7 bars) with a wide
-//      hysteresis band, a minimum holding period and a re-entry cooldown,
-//      so fee + slippage + impact (roughly 30-50 bps round trip) is not
-//      churned away on target-weight wiggles. Only hard risk exits
-//      (stop-loss, trailing give-back, drawdown brake) act every bar;
-//      softer trend-break exits need confirmation.
+//      hysteresis band, a minimum holding period for trims and a re-entry
+//      cooldown, so fee + slippage + impact (roughly 30-50 bps round
+//      trip) is not churned away on target-weight wiggles. Risk exits act
+//      every bar and override the minimum hold: losers are cut fast
+//      (tight stop, single-close trend break) because holding a loser
+//      longer in a falling tape costs far more than the exit fee.
 //   5. Guardrails are engineered in: if normal trading has not produced
 //      enough trades late in the window, tiny paced round trips top the
 //      count up to 9, and the drawdown brake keeps maximum drawdown far
-//      under 25%. In a confirmed downtrend the book sits near cash, so
+//      under 25%. In a confirmed downtrend the book sits in cash, so
 //      those tiny guardrail trades are the only bleed.
 //
 // Determinism: no clock, no environment, no Math.random. Every decision is
@@ -49,11 +58,12 @@ const MIN_DELTA_FRAC = 0.035; // ignore target changes below 3.5% of equity
 const CASH_BUFFER_FRAC = 0.015; // always leave ~1.5% cash unspent
 const MAX_SLIPPAGE_BPS = 250; // generous enough to fill, bounded
 const MAX_IMPACT_BPS = 70; // trim orders whose pool impact exceeds this
-const STOP_LOSS = -0.065; // exit a position down 6.5% from its cost
-const TRAIL_ARM = 0.1; // trailing exit arms after +10% peak gain
-const TRAIL_GIVEBACK = 0.06; // ...and fires on a 6% fall from the peak
-const DD_BRAKE_1 = -0.09; // equity 9% under its peak: cut exposure hard
-const DD_BRAKE_2 = -0.14; // equity 14% under its peak: near-cash
+const STOP_LOSS = -0.04; // exit a position down 4% from its cost, any bar
+const TRAIL_ARM = 0.06; // trailing exit arms after +6% peak gain
+const TRAIL_GIVEBACK = 0.035; // ...and fires on a 3.5% fall from the peak
+const DD_BRAKE_1 = -0.06; // equity 6% under its peak: cut exposure hard
+const DD_BRAKE_2 = -0.1; // equity 10% under its peak: near-cash
+const SCALE_IN_FRAC = 0.6; // first entry is 60% of target weight
 const BRAKE_COOLDOWN = 12; // bars the brake stays on once triggered
 const MIN_HOLD_BARS = 6; // no soft exits/trims before this age
 const REENTRY_COOLDOWN = 8; // bars before re-buying a symbol just exited
@@ -82,7 +92,6 @@ const history = new Map<string, number[]>();
 const peakPriceWhileHeld = new Map<string, number>();
 const firstHeldSeq = new Map<string, number>(); // approx. entry bar per holding
 const lastExitSeq = new Map<string, number>(); // for the re-entry cooldown
-const belowSlowStreak = new Map<string, number>(); // closes under slow EMA
 const partialTaken = new Set<string>(); // one partial profit-take per holding
 let peakEquity = 0; // in quote units, as a float for ratios only
 let brakeUntilSeq = -1;
@@ -201,9 +210,9 @@ interface Regime {
 
 /**
  * Market regime from SOL (the beta of this universe) plus breadth.
- * Gross exposure is the main lever against buy-and-hold: near-full in a
- * confirmed uptrend, roughly half when signals disagree, near zero when
- * the market is falling (cash then beats the basket by construction).
+ * Gross exposure is the main lever against buy-and-hold: near-full only
+ * in a confirmed uptrend, small when signals disagree, zero when the
+ * market is falling (cash then beats the basket by construction).
  */
 function readRegime(views: SymbolView[]): Regime {
   const sol = views.find((v) => v.symbol === 'SOL');
@@ -217,27 +226,36 @@ function readRegime(views: SymbolView[]): Regime {
 
   // Exposure is asymmetric on purpose: the cost of being invested in a
   // falling tape (losses plus ~30-50 bps per round trip) is paid for
-  // certain, while upside in a merely-mixed tape is speculative. So the
-  // mixed bands hold far less than the up bands, and a confirmed
-  // downtrend is essentially cash — cash beats a falling basket, and
-  // only the tiny late guardrail trades still print.
+  // certain, while upside in a merely-mixed tape is speculative. High
+  // gross is reserved for a CONFIRMED uptrend — SOL above its slow EMA
+  // with positive 12h and 24h momentum and at least half the universe
+  // participating — because that is the only tape where buy-and-hold's
+  // full exposure must be matched. Anything unconfirmed is mixed and
+  // holds at most ~18% in the two strongest names; a downtrend is pure
+  // cash (gross zero), and only the tiny late guardrail trades print.
+  const confirmedUp =
+    sol !== undefined &&
+    sol.price > sol.emaSlow &&
+    sol.mom12 > 0 &&
+    sol.mom24 > 0 &&
+    breadth >= 0.5;
   let gross: number;
   let label: Regime['label'];
-  if (gauge > 0.16) {
+  if (confirmedUp && gauge > 0.16) {
     label = 'up';
     gross = 0.9;
-  } else if (gauge > 0.05) {
+  } else if (confirmedUp) {
     label = 'up';
-    gross = 0.72;
+    gross = 0.78;
   } else if (gauge > -0.04) {
     label = 'mixed';
-    gross = 0.38;
+    gross = 0.18;
   } else if (gauge > -0.14) {
     label = 'mixed';
-    gross = 0.15;
+    gross = 0.1;
   } else {
     label = 'down';
-    gross = 0.03;
+    gross = 0;
   }
   return { gross, label, breadth };
 }
@@ -257,14 +275,17 @@ function targetWeights(
 ): Map<string, number> {
   const targets = new Map<string, number>();
   if (gross <= 0.01) return targets;
-  // Strict entry gate: a name must actually be in an uptrend — price
-  // above its slow EMA with positive 12h momentum and no deep 24h hole —
-  // before any capital is committed. The expected move has to clear a
-  // ~30-50 bps round trip, so marginal scores are left in cash. The 24h
-  // allowance is wider in a confirmed up-regime so an early reversal is
-  // not missed, and recently exited symbols sit out their cooldown.
-  const mom24Floor = label === 'up' ? -0.03 : -0.01;
-  const holdings = label === 'up' ? MAX_HOLDINGS : label === 'mixed' ? 3 : 2;
+  // Entry gate. Outside a confirmed uptrend it is absolute, no
+  // exceptions: positive 24h momentum AND positive 12h momentum AND
+  // price above the slow EMA — a name in a 24h hole is a falling knife
+  // however good its last 12 hours look, and deploying into a falling
+  // market in a mixed regime is exactly how exposure bleeds. Inside a
+  // confirmed uptrend the 24h allowance widens so an early reversal is
+  // not missed. Either way the expected move must clear a ~30-50 bps
+  // round trip, so marginal scores stay in cash, and recently exited
+  // symbols sit out their cooldown.
+  const mom24Floor = label === 'up' ? -0.03 : 0;
+  const holdings = label === 'up' ? MAX_HOLDINGS : 2;
   const ranked = [...views]
     .filter(
       (v) =>
@@ -279,13 +300,14 @@ function targetWeights(
     .slice(0, holdings);
   if (ranked.length === 0) return targets;
 
-  // If only one or two names pass the gate outside an uptrend, that is
-  // weak confirmation: invest proportionally less instead of forcing
-  // the full gross target into a single name.
+  // If only one name passes the gate outside an uptrend, that is weak
+  // confirmation: invest proportionally less instead of forcing the
+  // full gross target into a single name.
   let effectiveGross = gross;
-  if (label !== 'up') effectiveGross *= Math.min(1, ranked.length / 3);
-  // Per-name cap also tightens outside an uptrend.
-  const nameCap = label === 'up' ? WEIGHT_CAP : label === 'mixed' ? 0.18 : 0.05;
+  if (label !== 'up') effectiveGross *= Math.min(1, ranked.length / 2);
+  // Per-name cap also tightens hard outside an uptrend: at most ~10%
+  // in any one name when the tape is unconfirmed.
+  const nameCap = label === 'up' ? WEIGHT_CAP : 0.1;
 
   const raw = ranked.map((v) => Math.max(v.score, 0.01) / (0.5 + v.vol * 40));
   const rawSum = raw.reduce((a, b) => a + b, 0);
@@ -373,15 +395,8 @@ await runBars({
     const viewOf = new Map(views.map((v) => [v.symbol, v]));
     const regime = readRegime(views);
 
-    // Track holding age (for the minimum holding period) and how many
-    // consecutive closes each symbol has spent under its slow EMA (for
-    // confirmed trend-break exits instead of one-bar whipsaws).
-    for (const v of views) {
-      belowSlowStreak.set(
-        v.symbol,
-        v.price < v.emaSlow ? (belowSlowStreak.get(v.symbol) ?? 0) + 1 : 0,
-      );
-    }
+    // Track holding age for the minimum holding period (which now only
+    // restrains soft trims/rotations, never risk exits).
     for (const symbol of state.positions.keys()) {
       if (!firstHeldSeq.has(symbol)) firstHeldSeq.set(symbol, state.seq);
     }
@@ -406,8 +421,8 @@ await runBars({
     if (state.seq > brakeUntilSeq) brakeLevel = 0;
 
     let gross = regime.gross;
-    if (brakeLevel === 1) gross *= 0.4;
-    if (brakeLevel === 2) gross *= 0.15;
+    if (brakeLevel === 1) gross *= 0.35;
+    if (brakeLevel === 2) gross *= 0.1;
     // Volatility throttle: when SOL's hourly volatility is extreme, the
     // same gross exposure carries far more drawdown risk and momentum
     // signals whipsaw. Scale exposure down smoothly above ~1.6%/hour.
@@ -458,18 +473,16 @@ await runBars({
 
       const stopHit = pnlFrac <= STOP_LOSS;
       const trailHit = peakGain >= TRAIL_ARM && view.price <= peak * (1 - TRAIL_GIVEBACK);
-      // Trend break is a SOFT exit, so it needs confirmation: two
-      // consecutive closes under the slow EMA, both 6h and 12h momentum
-      // negative, and the minimum holding period served. Firing on a
-      // single soft bar in chop sold losers at the local low and then
-      // paid again to re-enter. Stop-loss / trailing / brake stay hard.
-      const trendBreak =
-        heldBars(symbol) >= MIN_HOLD_BARS &&
-        (belowSlowStreak.get(symbol) ?? 0) >= 2 &&
-        view.price < view.emaSlow * 0.99 &&
-        view.mom6 < -0.03 &&
-        view.mom12 < 0 &&
-        pnlFrac < 0.02;
+      // Trend break cuts losers FAST: a single close below the slow EMA
+      // with negative 6h momentum exits immediately, overriding the
+      // minimum holding period — no two-close confirmation, no waiting
+      // for a deeper hole. Patience here was the expensive choice: in a
+      // falling tape every extra bar held is paid for in drawdown, while
+      // the exit fee is a known ~15-25 bps and the re-entry cooldown
+      // stops a whipsaw from becoming a second round trip. The one
+      // guard is a position still up more than 2%, where the trailing
+      // exit, not the trend break, owns the decision.
+      const trendBreak = view.price < view.emaSlow && view.mom6 < 0 && pnlFrac < 0.02;
 
       if (stopHit || trailHit || trendBreak) {
         orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
@@ -505,6 +518,16 @@ await runBars({
     // A risk exit in an uptrend frees cash that should be redeployed on
     // the next bar, not at the next weekly cadence.
     if (soldThisBar && regime.label === 'up') forceRebalance = true;
+    // Conversely, a down regime or an active drawdown brake does not
+    // wait for the cadence either: while anything (other than the tiny
+    // guardrail position) is held, rebalance now so the book actually
+    // reaches its near-cash target instead of bleeding for up to 7 bars.
+    const holdsRealPosition = [...state.positions.keys()].some(
+      (s) => s !== guardrailSymbol,
+    );
+    if ((regime.label === 'down' || brakeLevel > 0) && holdsRealPosition) {
+      forceRebalance = true;
+    }
 
     // ---- decide whether this bar rebalances ------------------------------
     const cadenceDue = state.seq - lastRebalanceSeq >= REBALANCE_EVERY;
@@ -534,10 +557,16 @@ await runBars({
         const excess = value - targetValue;
         // Minimum holding period: a young position is not trimmed or
         // rotated out on a ranking wiggle. The exceptions are a full
-        // exit when the regime has turned down or the drawdown brake is
-        // on — capital preservation outranks patience.
+        // exit when the regime has turned down, the drawdown brake is
+        // on, or the young position is already underwater with no
+        // target weight left — capital preservation outranks patience,
+        // and min-hold never protects a loser.
         const young = heldBars(symbol) < MIN_HOLD_BARS;
-        const emergencyExit = targetWeight === 0 && (regime.label === 'down' || brakeLevel > 0);
+        const cost = Number(pos.cost);
+        const underwater = cost > 0 && value / cost - 1 < -0.02;
+        const emergencyExit =
+          targetWeight === 0 &&
+          (regime.label === 'down' || brakeLevel > 0 || underwater);
         if (young && !emergencyExit) continue;
         // A full exit (target zero) is allowed below the hysteresis band
         // so dust positions do not linger and bleed; partial trims must
@@ -566,9 +595,19 @@ await runBars({
           .map(([symbol, weight]) => {
             const held = state.positions.get(symbol);
             const heldValue = held ? Number(state.value(symbol, held.qty)) : 0;
-            return { symbol, deficit: weight * equity - heldValue };
+            const heldCost = held ? Number(held.cost) : 0;
+            const pnlFrac = heldCost > 0 ? heldValue / heldCost - 1 : 0;
+            // Scale in: a first entry into a name is only ~60% of its
+            // target weight. The remainder is added at a later
+            // rebalance — and only while the name still passes the
+            // entry gate (it is in `targets` at all) and is not
+            // underwater by more than 2%. Never average down into a
+            // name that is already proving the entry wrong.
+            const deficit = weight * equity - heldValue;
+            const sized = held ? deficit : deficit * SCALE_IN_FRAC;
+            return { symbol, deficit: sized, addBlocked: !!held && pnlFrac < -0.02 };
           })
-          .filter((b) => b.deficit > MIN_DELTA_FRAC * equity)
+          .filter((b) => !b.addBlocked && b.deficit > MIN_DELTA_FRAC * equity)
           .sort((a, b) => b.deficit - a.deficit);
 
         for (const buy of buys) {

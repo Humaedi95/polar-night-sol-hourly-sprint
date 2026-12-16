@@ -24,33 +24,42 @@ markets, so the bot is a regime-switching, cross-sectional momentum system:
   vertical moves are penalised rather than chased.
 - **Regime (gross exposure):** SOL's trend plus market breadth (share of
   symbols above their slow EMA with positive 12h momentum) set how much of
-  the book is invested at all — about 90% in a confirmed uptrend, at most
-  about 38% when signals disagree (15% when they lean down), and about 3%
-  in a confirmed downtrend, where cash beats the falling basket by
-  construction. Extreme SOL volatility throttles exposure further, and
-  thin early history scales entries in gradually.
-- **Selection and sizing:** only names actually in an uptrend are bought —
-  price above the slow EMA, positive 12h momentum, no deep 24h hole, and
-  a clear volatility-adjusted score — so the expected move can clear the
-  roughly 30–50 bps round-trip cost. The top names (four in an uptrend,
-  fewer otherwise) are weighted by score over volatility, capped at 24%
-  each in an uptrend and tighter outside one, with SOL + JITOSOL capped
-  together since JITOSOL is staked SOL, not diversification. Orders are
-  trimmed when estimated pool price impact would eat the edge.
+  the book is invested at all, asymmetrically — 78–90% only in a confirmed
+  uptrend (SOL above its slow EMA, positive 12h and 24h SOL momentum, at
+  least half the universe participating), at most about 18% across at most
+  two names when signals disagree (10% when they lean down), and zero in a
+  confirmed downtrend, where cash beats the falling basket by construction.
+  Extreme SOL volatility throttles exposure further, and thin early
+  history scales entries in gradually.
+- **Selection and sizing:** outside a confirmed uptrend the entry gate is
+  absolute — positive 24h momentum, positive 12h momentum and price above
+  the slow EMA, no exceptions — so capital is never deployed into a name
+  in a 24h hole just because its last 12 hours bounced. Inside a confirmed
+  uptrend the 24h allowance widens so an early reversal is not missed.
+  The top names (four in an uptrend, at most two otherwise) are weighted
+  by score over volatility, capped at 24% each in an uptrend and 10%
+  outside one, with SOL + JITOSOL capped together since JITOSOL is staked
+  SOL, not diversification. First entries scale in at about 60% of target
+  weight; the rest is added at a later rebalance only if the name still
+  passes the gate and is not underwater by more than 2% — never averaging
+  down. Orders are trimmed when estimated pool price impact would eat
+  the edge.
 - **Cadence and costs:** rebalancing runs every seven bars with a 3.5%
-  hysteresis band, a six-bar minimum holding period for soft exits and
-  trims, and an eight-bar cooldown before re-buying a symbol just exited,
-  so target-weight wiggles are not churned into fees. Sells and the buys
-  they fund are sequenced across bars, since a sell's proceeds cannot
-  fund a same-reply buy; proceeds are redeployed promptly only in an
-  uptrend.
-- **Risk exits (checked every bar):** a 6.5% stop-loss from cost, a
-  trailing exit after a 10% peak gain gives back 6%, a confirmed
-  trend-break exit (two closes under the slow EMA with negative 6h and
-  12h momentum), one partial profit-take on a truly vertical winner, and
-  a portfolio drawdown brake that cuts exposure hard at 9% and to
-  near-cash at 14% below the equity peak — keeping maximum drawdown far
-  inside the 25% guardrail.
+  hysteresis band, a six-bar minimum holding period for trims and
+  rotations only, and an eight-bar cooldown before re-buying a symbol just
+  exited, so target-weight wiggles are not churned into fees. Sells and
+  the buys they fund are sequenced across bars, since a sell's proceeds
+  cannot fund a same-reply buy; proceeds are redeployed promptly only in
+  an uptrend, while a down regime or an active drawdown brake forces an
+  immediate rebalance toward cash instead of waiting for the cadence.
+- **Risk exits (checked every bar, overriding the minimum hold):**
+  losers are cut fast — a 4% stop-loss from cost, a trend-break exit on a
+  single close below the slow EMA with negative 6h momentum (no
+  two-close confirmation), and a trailing exit that arms after a 6% peak
+  gain and fires on a 3.5% give-back — plus one partial profit-take on a
+  truly vertical winner and a portfolio drawdown brake that cuts exposure
+  hard at 6% and to near-cash at 10% below the equity peak, keeping
+  maximum drawdown far inside the 25% guardrail.
 - **Trade-count guardrail:** if normal trading has not reached nine
   trades by bar 40 of the window, tiny 1.5%-of-equity round trips in a
   calm liquid name top the count up at a paced interval — enough for the
